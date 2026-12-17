@@ -56,15 +56,16 @@ async function openSession() {
 async function stPost(route, body = {}, { raw = false, retry = true } = {}) {
     const s = session ?? await openSession();
     let res;
+    const form = body instanceof FormData; // file uploads go as multipart
     try {
         res = await fetch(`${ST_URL}${route}`, {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json',
+                ...(form ? {} : { 'Content-Type': 'application/json' }),
                 'X-CSRF-Token': s.token,
                 ...(s.cookie ? { Cookie: s.cookie } : {}),
             },
-            body: JSON.stringify(body),
+            body: form ? body : JSON.stringify(body),
         });
     } catch (err) {
         session = null;
@@ -233,7 +234,7 @@ const RELOAD_NOTE = 'Reload SillyTavern in the browser (F5) before editing there
 // ---------------------------------------------------------------------------
 // Server and tools
 // ---------------------------------------------------------------------------
-const server = new McpServer({ name: 'sillytavern', version: '1.0.0' });
+const server = new McpServer({ name: 'sillytavern', version: '1.1.0' });
 
 // Shared character fields (all optional; used by create and update)
 const characterFields = {
@@ -596,9 +597,13 @@ server.registerTool('read_chat', {
 // Vector memories (read-only): semantic search over chats SillyTavern's
 // Vector Storage extension has vectorized. Only the search route is used.
 // ---------------------------------------------------------------------------
-async function vectorSettings() {
+async function stSettings() {
     const res = await stPost('/api/settings/get');
-    const settings = typeof res?.settings === 'string' ? JSON.parse(res.settings) : (res?.settings ?? {});
+    return typeof res?.settings === 'string' ? JSON.parse(res.settings) : (res?.settings ?? {});
+}
+
+async function vectorSettings() {
+    const settings = await stSettings();
     const v = settings.extension_settings?.vectors ?? {};
     const source = v.source || 'transformers';
     const body = { source };
@@ -653,6 +658,136 @@ server.registerTool('search_memories', {
                 : 'Chat vectorizing is off in SillyTavern\'s Vector Storage settings.'));
     }
     return ok({ query, source, results: found });
+}));
+
+// ---------------------------------------------------------------------------
+// Image generation: ComfyUI, using SillyTavern's Image Generation settings
+// (workflow, model, size, style prefix, per-character prompts), the same way the
+// extension does it in the browser.
+// ---------------------------------------------------------------------------
+const PNG_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+// Same as the extension's combinePrefixes().
+function combinePrefixes(str1, str2, macro = '') {
+    const clean = (s) => String(s ?? '').trim().replace(/^,|,$/g, '').trim();
+    if (!str2) return str1 ?? '';
+    str1 = clean(str1);
+    str2 = clean(str2);
+    const result = macro && str1.includes(macro) ? str1.replace(macro, str2) : `${str1}, ${str2},`;
+    return clean(result);
+}
+
+// SillyTavern's file-name time format, e.g. 2026-12-17@09h05m03s123ms
+function humanizedDateTime() {
+    const d = new Date();
+    const p = (n, l = 2) => String(n).padStart(l, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}@${p(d.getHours())}h${p(d.getMinutes())}m${p(d.getSeconds())}s${p(d.getMilliseconds(), 3)}ms`;
+}
+
+async function characterAvatarBase64(avatar) {
+    try {
+        const s = session ?? await openSession();
+        const res = await fetch(`${ST_URL}/characters/${encodeURIComponent(avatar)}`, { headers: s.cookie ? { Cookie: s.cookie } : {} });
+        return res.ok ? Buffer.from(await res.arrayBuffer()).toString('base64') : PNG_PIXEL;
+    } catch {
+        return PNG_PIXEL;
+    }
+}
+
+async function previewOf(base64) {
+    // A small JPEG so the result fits in the reply; the full image is what gets saved.
+    const { Jimp } = await import('jimp');
+    const image = await Jimp.read(Buffer.from(base64, 'base64'));
+    image.scaleToFit({ w: 512, h: 512 });
+    return (await image.getBuffer('image/jpeg', { quality: 80 })).toString('base64');
+}
+
+server.registerTool('generate_image', {
+    title: 'Generate an image',
+    description: 'Draw a character with ComfyUI, using SillyTavern\'s Image Generation settings (workflow, model, size, style prefix and negative prompt). ' +
+        'The style prefix and the character\'s own saved image prompt are added automatically. ' +
+        'save_as "gallery" adds the image to the character\'s gallery and changes nothing else; "avatar" replaces the card\'s picture (the card is backed up first). ' +
+        'Ask the user which one they want unless they already said. ComfyUI must be running.',
+    inputSchema: {
+        name: z.string().describe('Character name or file name.'),
+        save_as: z.enum(['gallery', 'avatar']).describe('"gallery" (keep the current picture) or "avatar" (replace the card picture).'),
+        prompt: z.string().min(1).describe('What to draw, in the style the model expects (for anime models, comma-separated tags: "1girl, silver hair, green cloak, standing in a forest, upper body"). Base it on the character\'s description.'),
+        negative_prompt: z.string().optional().describe('Extra things to avoid, added to the saved negative prompt.'),
+        width: z.number().int().min(256).max(2048).optional().describe('Default: the Image Generation setting. Avatars look best in portrait, e.g. 832x1216.'),
+        height: z.number().int().min(256).max(2048).optional(),
+        seed: z.number().int().min(0).optional().describe('Repeat a result with the same seed. Default: random.'),
+    },
+}, writeTool(async ({ name, save_as, prompt, negative_prompt, width, height, seed }) => {
+    const avatar = await findCharacter(name);
+    const card = await getFullCharacter(avatar);
+    const charName = card.name ?? avatar.replace(/\.png$/i, '');
+    const settings = await stSettings();
+    const sd = settings.extension_settings?.sd ?? {};
+
+    if (sd.source !== 'comfy') {
+        throw new Error(`Image Generation in SillyTavern is set to "${sd.source ?? 'none'}". This tool supports ComfyUI only: pick ComfyUI under Extensions → Image Generation.`);
+    }
+    const comfyUrl = String(sd.comfy_url || 'http://127.0.0.1:8188').replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, '$1127.0.0.1');
+    if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(new URL(comfyUrl).hostname)) {
+        throw new Error(`ComfyUI is set to ${comfyUrl}, which is not on this PC. This tool only uses a local ComfyUI.`);
+    }
+
+    // Prompt, the way the extension builds it: style prefix + character prompt + this prompt.
+    const key = avatar.replace(/\.png$/i, '');
+    const prefix = combinePrefixes(sd.prompt_prefix ?? '', sd.character_prompts?.[key] ?? '');
+    const fullPrompt = combinePrefixes(prefix, prompt, '{prompt}').replaceAll('{{char}}', charName);
+    const fullNegative = combinePrefixes(combinePrefixes(sd.negative_prompt ?? '', sd.character_negative_prompts?.[key] ?? ''), negative_prompt ?? '')
+        .replaceAll('{{char}}', charName);
+    const usedSeed = seed ?? (sd.seed >= 0 ? sd.seed : Math.round(Math.random() * Number.MAX_SAFE_INTEGER));
+
+    let workflow = await stPost('/api/sd/comfy/workflow', { file_name: sd.comfy_workflow || 'Default_Comfy_Workflow.json' });
+    if (typeof workflow !== 'string') workflow = JSON.stringify(workflow);
+    const values = {
+        prompt: fullPrompt,
+        negative_prompt: fullNegative,
+        seed: usedSeed,
+        denoise: sd.denoising_strength ?? 1.0,
+        clip_skip: isNaN(sd.clip_skip) ? -1 : -sd.clip_skip,
+        model: sd.model, vae: sd.vae, sampler: sd.sampler, scheduler: sd.scheduler,
+        steps: sd.steps, scale: sd.scale,
+        width: width ?? sd.width, height: height ?? sd.height,
+    };
+    for (const [k, v] of Object.entries(values)) workflow = workflow.replaceAll(`"%${k}%"`, JSON.stringify(v));
+    for (const ph of sd.comfy_placeholders ?? []) {
+        workflow = workflow.replaceAll(`"%${ph.find}%"`, JSON.stringify(String(ph.replace ?? '').replaceAll('{{char}}', charName)));
+    }
+    if (workflow.includes('"%char_avatar%"')) workflow = workflow.replaceAll('"%char_avatar%"', JSON.stringify(await characterAvatarBase64(avatar)));
+    workflow = workflow.replaceAll('"%user_avatar%"', JSON.stringify(PNG_PIXEL));
+
+    let image;
+    try {
+        image = await stPost('/api/sd/comfy/generate', { url: comfyUrl, prompt: `{"prompt": ${workflow}}` });
+    } catch (err) {
+        throw new Error(`${err.message}\nIs ComfyUI running at ${comfyUrl}?`);
+    }
+    if (!image?.data) throw new Error('ComfyUI returned no image.');
+    const format = image.format || 'png';
+
+    let result;
+    if (save_as === 'gallery') {
+        const saved = await stPost('/api/images/upload', {
+            image: image.data, format, ch_name: charName, filename: `${charName}_${humanizedDateTime()}`,
+        });
+        result = { character: charName, saved_to_gallery: saved.path, seed: usedSeed, prompt: fullPrompt };
+    } else {
+        const backup = await backupCharacter(avatar);
+        const form = new FormData();
+        form.append('avatar_url', avatar);
+        form.append('avatar', new Blob([Buffer.from(image.data, 'base64')], { type: `image/${format}` }), `avatar.${format}`);
+        await stPost('/api/characters/edit-avatar', form);
+        result = { character: charName, avatar_replaced: avatar, backup, seed: usedSeed, prompt: fullPrompt, note: RELOAD_NOTE };
+    }
+
+    const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+    try {
+        content.push({ type: 'image', data: await previewOf(image.data), mimeType: 'image/jpeg' });
+    } catch { /* preview is optional */ }
+    return { content };
 }));
 
 // `node index.js --check` (used by Start.bat): test the connection to SillyTavern and exit.

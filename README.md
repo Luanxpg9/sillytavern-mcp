@@ -26,6 +26,7 @@ Example requests once it's connected:
 | `add_entry`, `update_entry` | Add lore, or edit, append to or disable an entry |
 | `list_chats`, `read_chat` | List character and group chats, and read their latest messages |
 | `search_memories` | Search chats by meaning through Vector Storage (read-only) |
+| `generate_image` | Draw a character with ComfyUI and save it to their gallery or as their card picture |
 
 ## Safety
 
@@ -41,6 +42,8 @@ Example requests once it's connected:
 - **Read-only memories.** `search_memories` only uses Vector Storage's search
   route, never insert, delete or purge. It only searches chats that
   SillyTavern lists.
+- **Local ComfyUI only.** `generate_image` refuses a ComfyUI address that
+  is not on this computer.
 
 ## Requirements
 
@@ -116,6 +119,22 @@ whitelist on and no login.
   provider.
 - Vector Storage stores messages in small chunks. Each result gives the
   matching chunk, the full message it came from, and who said it.
+
+## Generating images
+
+`generate_image` uses SillyTavern's **Image Generation** extension settings,
+the same way the extension does:
+
+- Set the source to **ComfyUI**, and keep ComfyUI running. Other sources
+  are not supported yet.
+- It uses your workflow, model, size, sampler, steps, style prefix and
+  negative prompt, plus the character's own image prompt if you saved one.
+- `save_as` picks where the image goes:
+  - `gallery` adds it to the character's gallery and changes nothing else.
+  - `avatar` replaces the card picture. The card is backed up first, and its
+    text is kept.
+- Claude writes the prompt from the character's description and gets a small
+  preview back, so it can check the result.
 
 ## Good to know
 
